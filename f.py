@@ -169,7 +169,7 @@ class VASPForceAnalyzer:
     def parse_outcar(self):
         """Parse force data from OUTCAR file."""
         HEADER_RE = re.compile(r'^\s*POSITION\b.*TOTAL-FORCE', re.I)
-        DASH_RE = re.compile(r'^-+')
+        DASH_RE = re.compile(r'^\s*-{2,}\s*$')
         
         try:
             force_tables = []
