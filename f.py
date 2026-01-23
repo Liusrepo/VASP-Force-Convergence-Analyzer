@@ -1,44 +1,40 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-VASP Force Convergence Analyzer
-Author: Leo; 
+VTST-VASP Force Convergence Analyzer
+For VASP compiled with VTST code (considers stress tensor)
+Author: Leo; lyx034486@gmail.com
+Plot optimized by Claude
 """
 
-import re 
-import math 
-import sys
-import os
-import datetime
-import json
+import re
+import math
 import time
 from collections import Counter
 
 
-class VASPForceAnalyzer:
-    
+class VTSTForceAnalyzer:
+
     def __init__(self, poscar_file="POSCAR", incar_file="INCAR", outcar_file="OUTCAR"):
         self.poscar_file = poscar_file
         self.incar_file = incar_file
         self.outcar_file = outcar_file
         self.atom_data = []
-        self.force_tables = []
-        self.ediffg = 0.03
-        self.log_data = {"timestamp": datetime.datetime.now().isoformat()}
+        self.ionic_steps = []
+        self.ediffg = 0.05
 
     def parse_incar(self):
         try:
             with open(self.incar_file, 'r') as f:
                 for line in f:
                     if 'EDIFFG' in line and not line.strip().startswith('#'):
-                        match = re.search(r'(?i)\bEDIFFG\s*=\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?)', line)
+                        match = re.search(r'EDIFFG\s*=\s*([+-]?[\d.]+(?:[eEdD][+-]?\d+)?)', line, re.I)
                         if match:
-                            val = match.group(1).replace('D','E').replace('d','E')
+                            val = match.group(1).replace('D', 'E').replace('d', 'E')
                             self.ediffg = abs(float(val))
-                            self.log_data["ediffg"] = self.ediffg
                             return self.ediffg
         except IOError:
-            print("Warning: INCAR file not found, using default EDIFFG = {0} eV/A".format(self.ediffg))
+            print(f"Warning: INCAR not found, using default EDIFFG = {self.ediffg} eV/A")
         return self.ediffg
 
     def parse_poscar(self):
@@ -47,61 +43,35 @@ class VASPForceAnalyzer:
                 lines = [ln.rstrip('\n') for ln in f]
 
             if len(lines) < 8:
-                raise ValueError("POSCAR seems too short.")
+                raise ValueError("POSCAR too short")
 
-            # Parse elements and counts (VASP5 format preferred)
             elements = lines[5].split()
-            counts_line = lines[6].split()
             try:
-                counts = [int(x) for x in counts_line]
+                counts = [int(x) for x in lines[6].split()]
             except ValueError:
-                # VASP4 compatibility
                 elements = ['X']
-                try:
-                    counts = [int(x) for x in lines[5].split()]
-                except Exception:
-                    raise ValueError("Failed to parse element counts from POSCAR.")
-                counts = [sum(counts)]
+                counts = [sum(int(x) for x in lines[5].split())]
 
             if len(elements) != len(counts):
-                raise ValueError(f"Elements ({elements}) and counts ({counts}) length mismatch.")
+                raise ValueError("Elements and counts mismatch")
 
             total_atoms = sum(counts)
 
-            # Locate selective dynamics and coordinate system lines
             selective_idx = -1
-            for i, line in enumerate(lines):
+            for i, line in enumerate(lines[7:], 7):
                 if line.strip().lower().startswith('selective'):
                     selective_idx = i
                     break
 
-            coord_type_idx = selective_idx + 1 if selective_idx != -1 else 7
-            if coord_type_idx >= len(lines):
-                raise ValueError("Failed to locate coordinate system line (Direct/Cartesian).")
-
-            coord_type_str = lines[coord_type_idx].strip().lower()
-            if coord_type_str.startswith('d'):
-                coord_type = 'direct'
-            elif coord_type_str.startswith('c'):
-                coord_type = 'cartesian'
+            coord_start = 8
+            if selective_idx != -1:
+                coord_start = selective_idx + 2
             else:
-                if coord_type_idx + 1 < len(lines):
-                    s2 = lines[coord_type_idx + 1].strip().lower()
-                    if s2.startswith('d'):
-                        coord_type = 'direct'
-                        coord_type_idx += 1
-                    elif s2.startswith('c'):
-                        coord_type = 'cartesian'
-                        coord_type_idx += 1
-                    else:
-                        raise ValueError("Unknown coordinate system; expected 'Direct' or 'Cartesian'.")
-                else:
-                    raise ValueError("Unknown coordinate system; expected 'Direct' or 'Cartesian'.")
+                for i in range(7, min(10, len(lines))):
+                    if lines[i].strip().lower().startswith(('d', 'c')):
+                        coord_start = i + 1
+                        break
 
-            coord_start = coord_type_idx + 1
-            self.log_data["coord_type"] = coord_type
-
-            # Build atom list
             atom_data = []
             atom_idx = 0
             for elem, count in zip(elements, counts):
@@ -110,13 +80,10 @@ class VASPForceAnalyzer:
                     atom_data.append({
                         'index': atom_idx,
                         'element': elem,
-                        'label': f"{elem}{atom_idx}",
-                        'position': None,
                         'movable': True,
                         'constraints': (True, True, True)
                     })
 
-            # Parse coordinates and selective dynamics flags
             for i, atom in enumerate(atom_data):
                 line_idx = coord_start + i
                 if line_idx >= len(lines):
@@ -126,325 +93,411 @@ class VASPForceAnalyzer:
                     continue
 
                 parts = line.split()
-                if len(parts) < 3:
-                    continue
-                try:
-                    x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
-                except ValueError:
-                    continue
-
-                atom['position'] = (x, y, z)
-
-                if len(parts) >= 6:
+                if len(parts) >= 6 and selective_idx != -1:
                     tx = parts[3].upper().startswith('T')
                     ty = parts[4].upper().startswith('T')
                     tz = parts[5].upper().startswith('T')
                     atom['movable'] = tx or ty or tz
                     atom['constraints'] = (tx, ty, tz)
-                else:
-                    if selective_idx != -1:
-                        atom['movable'] = True
-                        atom['constraints'] = (True, True, True)
 
             self.atom_data = atom_data
-            self.log_data["total_atoms"] = len(atom_data)
-            self.log_data["movable_atoms"] = sum(1 for a in atom_data if a['movable'])
-
-            # Cache movable atom indices for performance
-            self._movable_idx = [i for i, a in enumerate(atom_data) if a['movable']]
-
-            if any(a['position'] is None for a in atom_data):
-                missing = sum(1 for a in atom_data if a['position'] is None)
-                print(f"Warning: {missing} atom(s) have no parsed position in POSCAR (line count may be short).")
-
             return atom_data
 
         except IOError:
-            print("Warning: POSCAR file not found")
+            print("Warning: POSCAR not found")
             return []
         except ValueError as e:
             print(f"Error: {e}")
             return []
 
     def parse_outcar(self):
-        """Parse force data from OUTCAR file."""
-        HEADER_RE = re.compile(r'^\s*POSITION\b.*TOTAL-FORCE', re.I)
-        DASH_RE = re.compile(r'^\s*-{2,}\s*$')
-        
+        FORCES_RE = re.compile(r'FORCES:\s*max atom,\s*RMS\s+([\d.]+)\s+([\d.]+)')
+        FORCE_TOTAL_RE = re.compile(r'FORCE total and by dimension\s+([\d.]+)\s+([\d.]+)')
+        STRESS_RE = re.compile(r'Stress total and by dimension\s+([\d.]+)\s+([\d.]+)')
+        HEADER_RE = re.compile(r'POSITION\s+TOTAL-FORCE', re.I)
+        DASH_RE = re.compile(r'^-+$')
+
         try:
-            force_tables = []
-            forces = None
+            ionic_steps = []
+            per_atom_forces = []
+            in_force_block = False
+            skip_dash = False
+            pending_step = None
+
             with open(self.outcar_file, 'r') as f:
-                in_block = False
-                skip_next = 0
+                for line in f:
+                    line = line.rstrip('\n')
 
-                for raw in f:
-                    line = raw.rstrip('\n')
-                    if not in_block:
-                        if HEADER_RE.search(line):
-                            in_block = True
-                            skip_next = 1
-                            forces = []
+                    if HEADER_RE.search(line):
+                        in_force_block = True
+                        skip_dash = True
+                        per_atom_forces = []
                         continue
 
-                    if skip_next > 0:
-                        skip_next -= 1
-                        continue
-
-                    s = line.strip()
-                    if not s or DASH_RE.match(s):
-                        if forces:
-                            force_tables.append(forces)
-                        in_block = False
-                        forces = None
-                        continue
-
-                    parts = s.split()
-                    if len(parts) >= 6:
-                        try:
-                            x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
-                            fx, fy, fz = float(parts[3]), float(parts[4]), float(parts[5])
-                            mag = (fx**2 + fy**2 + fz**2) ** 0.5
-                            forces.append({'position': (x,y,z), 'force': (fx,fy,fz), 'magnitude': mag})
-                        except ValueError:
+                    if in_force_block:
+                        if skip_dash:
+                            skip_dash = False
                             continue
 
-            self.force_tables = force_tables
-            self.log_data["ionic_steps"] = len(force_tables)
-            return force_tables
-        except IOError:
-            print("Error: OUTCAR file not found!")
-            return []
+                        stripped = line.strip()
+                        if DASH_RE.match(stripped) or not stripped:
+                            in_force_block = False
+                            continue
 
-    def calculate_convergence_metrics(self):
-        if not self.force_tables:
+                        parts = stripped.split()
+                        if len(parts) >= 6:
+                            try:
+                                px, py, pz = float(parts[0]), float(parts[1]), float(parts[2])
+                                fx, fy, fz = float(parts[3]), float(parts[4]), float(parts[5])
+                                mag = math.sqrt(fx*fx + fy*fy + fz*fz)
+                                per_atom_forces.append({
+                                    'position': (px, py, pz),
+                                    'force': (fx, fy, fz),
+                                    'magnitude': mag
+                                })
+                            except ValueError:
+                                continue
+                        continue
+
+                    m = FORCES_RE.search(line)
+                    if m:
+                        pending_step = {
+                            'max_force': float(m.group(1)),
+                            'rms_force': float(m.group(2)),
+                            'per_atom_forces': per_atom_forces[:]
+                        }
+                        continue
+
+                    if pending_step:
+                        m = FORCE_TOTAL_RE.search(line)
+                        if m:
+                            pending_step['force_total'] = float(m.group(1))
+                            continue
+
+                        m = STRESS_RE.search(line)
+                        if m:
+                            pending_step['stress_total'] = float(m.group(1))
+                            ionic_steps.append(pending_step)
+                            pending_step = None
+                            continue
+
+            if pending_step:
+                ionic_steps.append(pending_step)
+
+            self.ionic_steps = ionic_steps
+            return ionic_steps
+
+        except IOError:
+            print("Error: OUTCAR not found")
             return []
-        
-        convergence_data = []
-        for step, forces in enumerate(self.force_tables, 1):
-            if not forces:
-                continue
-            
-            magnitudes = [f['magnitude'] for f in forces]
-            max_force = max(magnitudes)
-            rms_force = math.sqrt(sum(m**2 for m in magnitudes) / len(magnitudes))
-            converged = max_force < self.ediffg
-            
-            convergence_data.append({
-                'step': step,
-                'max_force': max_force,
-                'rms_force': rms_force,
-                'converged': converged
-            })
-        
-        return convergence_data
 
     def identify_problematic_atoms(self):
-        """Identify atoms with forces exceeding EDIFFG threshold."""
-        if not self.force_tables or not self.atom_data:
+        if not self.ionic_steps or not self.atom_data:
             return []
-        
-        final_forces = self.force_tables[-1]
-        problematic_atoms = []
-        
-        movable_indices = getattr(self, "_movable_idx", range(len(self.atom_data)))
-        
-        for i in movable_indices:
-            if i < len(final_forces) and i < len(self.atom_data):
-                atom = self.atom_data[i]
-                force_data = final_forces[i]
-                if atom['movable'] and force_data['magnitude'] > self.ediffg:
-                    problematic_atoms.append({
-                        'index': atom['index'],
-                        'element': atom['element'],
-                        'position': atom['position'],
-                        'force_magnitude': force_data['magnitude'],
-                        'force_vector': force_data['force']
-                    })
-        
-        problematic_atoms.sort(key=lambda x: x['force_magnitude'], reverse=True)
-        return problematic_atoms
 
-    def plot_convergence(self, width=80, height=20, char='*'):
-        """Generate ASCII plot of force convergence on log scale."""
-        data = self.calculate_convergence_metrics()
-        if not data:
-            print("Warning: No convergence data available for ASCII plotting")
+        final_step = self.ionic_steps[-1]
+        per_atom = final_step.get('per_atom_forces', [])
+        problematic = []
+
+        for i, atom in enumerate(self.atom_data):
+            if i >= len(per_atom):
+                break
+            if not atom['movable']:
+                continue
+
+            force_data = per_atom[i]
+            constraints = atom['constraints']
+            fx, fy, fz = force_data['force']
+
+            eff_fx = fx if constraints[0] else 0.0
+            eff_fy = fy if constraints[1] else 0.0
+            eff_fz = fz if constraints[2] else 0.0
+            eff_mag = math.sqrt(eff_fx**2 + eff_fy**2 + eff_fz**2)
+
+            if eff_mag > self.ediffg:
+                problematic.append({
+                    'index': atom['index'],
+                    'element': atom['element'],
+                    'position': force_data.get('position', (0, 0, 0)),
+                    'force_magnitude': eff_mag,
+                    'force_vector': (eff_fx, eff_fy, eff_fz),
+                    'constraints': constraints
+                })
+
+        problematic.sort(key=lambda x: x['force_magnitude'], reverse=True)
+        return problematic
+
+    def _get_nice_ticks(self, vmin, vmax):
+        """Generate 'nice' tick values for log scale axis.
+        
+        Professional plotting convention: use 1-2-5 sequence
+        (1, 2, 5, 10, 20, 50, 100, ...) or (0.1, 0.2, 0.5, 1, 2, 5, ...)
+        """
+        # Standard "nice" values per decade
+        nice_per_decade = [1.0, 2.0, 5.0]
+        
+        log_min = math.floor(math.log10(vmin))
+        log_max = math.ceil(math.log10(vmax))
+        
+        ticks = []
+        for exp in range(log_min - 1, log_max + 2):
+            for mult in nice_per_decade:
+                val = mult * (10 ** exp)
+                if vmin * 0.95 <= val <= vmax * 1.05:
+                    ticks.append(val)
+        
+        return sorted(set(ticks))
+
+    def plot_convergence(self, width=80, height=20):
+        """Generate ASCII scatter plot with professional data visualization.
+        
+        Design principles:
+        1. Y-axis tightly fits DATA range (not arbitrary padding)
+        2. Use '*' for universal shell compatibility  
+        3. Nice tick values (1-2-5 sequence)
+        4. EDIFFG threshold shown only when relevant to data
+        5. No distracting grid lines - clean scatter plot
+        """
+        if not self.ionic_steps:
+            print("No data for plotting")
             return
 
-        series = [d['max_force'] for d in data]
-        steps = [d['step'] for d in data]
-        n = len(series)
+        max_forces = [s['max_force'] for s in self.ionic_steps]
+        n = len(max_forces)
+        
+        # Data statistics
+        f_min, f_max = min(max_forces), max(max_forces)
+        f_first, f_last = max_forces[0], max_forces[-1]
+        
+        # === KEY: Y-axis range based on DATA ===
+        # Small padding (10%) to avoid points touching axes
+        log_data_min = math.log10(f_min)
+        log_data_max = math.log10(f_max)
+        log_range = log_data_max - log_data_min
+        
+        # Handle flat data (all similar values)
+        if log_range < 0.1:
+            log_range = 0.2
+            
+        padding = log_range * 0.1
+        log_min = log_data_min - padding
+        log_max = log_data_max + padding
+        
+        # Include EDIFFG only if it's within 0.5 decades of data range
+        log_ediffg = math.log10(self.ediffg)
+        ediffg_in_range = (log_min - 0.5) <= log_ediffg <= (log_max + 0.5)
+        
+        if ediffg_in_range:
+            if log_ediffg > log_max:
+                log_max = log_ediffg + padding * 0.5
+            elif log_ediffg < log_min:
+                log_min = log_ediffg - padding * 0.5
 
-        eps = 1e-12
-        ediffg = max(self.ediffg, eps)
-        vals = [max(v, eps) for v in series]
+        # Canvas setup
+        left_margin = 9
+        plot_w = width - left_margin - 2
+        plot_h = height - 4
 
-        # Log scale transformation
-        yvals = [math.log10(v) for v in vals]
-        yref = math.log10(ediffg)
-        y_label = "log10(Force) [eV/Å]"
-
-        ymin, ymax = min(yvals + [yref]), max(yvals + [yref])
-        if abs(ymax - ymin) < 1e-12:
-            ymax = ymin + 1.0
-
-        left_margin = 10
-        bottom_margin = 2
-        plot_w = max(10, width - left_margin - 1)
-        plot_h = max(6, height - bottom_margin - 1)
-
-        canvas = [[' ' for _ in range(left_margin + plot_w + 1)]
-                  for _ in range(plot_h + bottom_margin + 1)]
+        canvas = [[' ' for _ in range(width)] for _ in range(height)]
 
         # Draw axes
-        y_axis_x = left_margin
-        x_axis_y = plot_h
         for y in range(plot_h + 1):
-            canvas[y][y_axis_x] = '|'
-        for x in range(y_axis_x, y_axis_x + plot_w + 1):
-            canvas[x_axis_y][x] = '-'
-        canvas[x_axis_y][y_axis_x] = '+'
+            canvas[y][left_margin] = '|'
+        for x in range(left_margin, left_margin + plot_w + 1):
+            canvas[plot_h][x] = '-'
+        canvas[plot_h][left_margin] = '+'
 
-        def put_text(y, x, s):
+        def put_text(row, col, s):
             for i, ch in enumerate(s):
-                if 0 <= y < len(canvas) and 0 <= x + i < len(canvas[0]):
-                    canvas[y][x + i] = ch
+                if 0 <= row < len(canvas) and 0 <= col + i < len(canvas[0]):
+                    canvas[row][col + i] = ch
 
-        def fmt_val(v):
-            val = 10 ** v
-            return f"{val:.2e}"
+        def fmt_force(v):
+            """Smart formatting based on magnitude."""
+            if v >= 1:
+                return f"{v:.1f}"
+            elif v >= 0.1:
+                return f"{v:.2f}"
+            elif v >= 0.01:
+                return f"{v:.3f}"
+            elif v >= 0.001:
+                return f"{v:.4f}"
+            else:
+                return f"{v:.1e}"
 
-        # Axis labels
-        put_text(0, 0, f"{fmt_val(ymax):>9}")
-        put_text(plot_h // 2, 0, f"{fmt_val((ymax + ymin) / 2):>9}")
-        put_text(plot_h, 0, f"{fmt_val(ymin):>9}")
-
-        put_text(x_axis_y + 1, y_axis_x, f"{steps[0]}")
-        end_label = f"{steps[-1]}"
-        put_text(x_axis_y + 1, y_axis_x + plot_w - len(end_label) + 1, end_label)
+        def map_y(fv):
+            """Map force value to canvas row."""
+            eps = 1e-15
+            log_v = math.log10(max(fv, eps))
+            if log_max == log_min:
+                t = 0.5
+            else:
+                t = (log_v - log_min) / (log_max - log_min)
+            t = max(0.0, min(1.0, t))
+            return int(round((1 - t) * (plot_h - 1)))
 
         def map_x(i):
-            return y_axis_x + int(round(i * plot_w / (n - 1))) if n > 1 else y_axis_x + plot_w // 2
+            """Map step index to canvas column."""
+            if n == 1:
+                return left_margin + plot_w // 2
+            return left_margin + 1 + int(round(i * (plot_w - 2) / (n - 1)))
 
-        def map_y(yval):
-            t = (yval - ymin) / (ymax - ymin)
-            t = max(0.0, min(1.0, t))
-            return int(round((1 - t) * plot_h))
+        # === Y-axis tick marks (nice values) ===
+        nice_ticks = self._get_nice_ticks(10**log_min, 10**log_max)
+        
+        # Limit to ~5 ticks for readability
+        if len(nice_ticks) > 6:
+            step = len(nice_ticks) // 5
+            nice_ticks = nice_ticks[::step]
+        
+        for tv in nice_ticks:
+            row = map_y(tv)
+            if 0 <= row < plot_h:
+                label = fmt_force(tv)
+                put_text(row, left_margin - len(label) - 1, label)
+                canvas[row][left_margin] = '+'
 
-        # Draw threshold line
-        y_thr = map_y(yref)
-        for x in range(y_axis_x + 1, y_axis_x + plot_w + 1):
-            if canvas[y_thr][x] == ' ':
-                canvas[y_thr][x] = '='
-        put_text(max(0, y_thr - 1), 0, f"{('EDIFFG'):>9}")
+        # === EDIFFG threshold line ===
+        if ediffg_in_range:
+            y_thr = map_y(self.ediffg)
+            if 0 <= y_thr < plot_h:
+                # Draw threshold as dashed line
+                for x in range(left_margin + 1, left_margin + plot_w + 1):
+                    if x % 3 != 0:  # Dashed pattern
+                        canvas[y_thr][x] = '-'
+                # Label on right
+                thr_label = f" EDIFFG={self.ediffg:.2g}"
+                put_text(y_thr, left_margin + plot_w + 1, thr_label)
 
-        # Plot data points
-        for i, yv in enumerate(yvals):
-            x, y = map_x(i), map_y(yv)
-            canvas[y][x] = char
+        # === X-axis labels ===
+        put_text(plot_h + 1, left_margin, "1")
+        if n > 2:
+            mid_step = n // 2 + 1
+            mid_x = map_x(n // 2)
+            put_text(plot_h + 1, mid_x - len(str(mid_step)) // 2, str(mid_step))
+        end_label = str(n)
+        put_text(plot_h + 1, left_margin + plot_w - len(end_label) + 1, end_label)
+        
+        # X-axis title
+        x_title = "Ionic Step"
+        put_text(plot_h + 2, left_margin + (plot_w - len(x_title)) // 2, x_title)
 
-        title = f"Max Force Convergence (EDIFFG={self.ediffg:.3g} eV/Å, log scale)"
-        print("\n" + title)
-        put_text(0, max(0, (left_margin - len(y_label)) // 2), y_label)
+        # === Plot data points with '*' ===
+        for i, fv in enumerate(max_forces):
+            px, py = map_x(i), map_y(fv)
+            if 0 <= py < plot_h and left_margin < px < left_margin + plot_w + 1:
+                canvas[py][px] = '*'
 
+        # === Print plot ===
+        converged = f_last < self.ediffg
+        status_char = "OK" if converged else "!!"
+        reduction = (1 - f_last / f_first) * 100 if f_first > 0 else 0
+        
+        print(f"\nMax Force Convergence [{status_char}] (EDIFFG={self.ediffg:.2g} eV/A)")
+        print(f"  Start: {f_first:.4f} -> End: {f_last:.4f} eV/A  ({reduction:+.1f}%)")
+        print()
+        
         for row in canvas:
-            print(''.join(row))
+            print(''.join(row).rstrip())
+        
+        # Status summary
+        if converged:
+            print(f"\n  [CONVERGED] Final force {f_last:.4f} < {self.ediffg:.4f} eV/A")
+        else:
+            print(f"\n  [NOT CONVERGED] Final force {f_last:.4f} > {self.ediffg:.4f} eV/A")
 
-        self.log_data["ascii_plot"] = {
-            "type": "max_force",
-            "scale": "log",
-            "width": width,
-            "height": height
-        }
+    def print_report(self):
+        print("\n" + "=" * 80)
+        print("VTST-VASP Force Convergence Analysis Report")
+        print("=" * 80)
 
-    def print_report(self, convergence_data=None, problematic=None):
-        if convergence_data is None:
-            convergence_data = self.calculate_convergence_metrics()
-        if problematic is None:
-            problematic = self.identify_problematic_atoms()
-
-        print("\n" + "="*80)
-        print("VASP Force Convergence Analysis Report")
-        print("="*80)
+        if self.ionic_steps:
+            final = self.ionic_steps[-1]
+            status = "CONVERGED" if final['max_force'] < self.ediffg else "NOT CONVERGED"
+            print(f"\n>>> Status: {status} | Max Force: {final['max_force']:.4f} eV/A | "
+                  f"Target: {self.ediffg:.4f} eV/A | Steps: {len(self.ionic_steps)}")
 
         print("\nConfiguration:")
-        print("  EDIFFG: {0:.4f} eV/Å".format(self.ediffg))
+        print(f"  EDIFFG: {self.ediffg:.4f} eV/A")
 
         if self.atom_data:
-            movable = sum(1 for a in self.atom_data if a.get('movable', True))
+            movable = sum(1 for a in self.atom_data if a['movable'])
             fixed = len(self.atom_data) - movable
-            print("  Total atoms: {0}".format(len(self.atom_data)))
-            print("  Movable atoms: {0}".format(movable))
-            print("  Fixed atoms: {0}".format(fixed))
+            elem_count = Counter(a['element'] for a in self.atom_data)
+            print(f"  Total atoms: {len(self.atom_data)}")
+            print(f"  Movable atoms: {movable}")
+            print(f"  Fixed atoms: {fixed}")
+            print(f"  Elements: {dict(elem_count)}")
 
-            element_count = Counter(a.get('element', 'X') for a in self.atom_data)
-            print("  Elements: {0}".format(dict(element_count)))
+        if self.ionic_steps:
+            nsteps = len(self.ionic_steps)
+            print(f"\nOptimization Progress ({nsteps} ionic steps):")
+            print("-" * 70)
+            print(f"{'Step':>4}  {'Max Force':>12}  {'RMS Force':>12}  {'Stress':>10}  {'Status':<10}")
+            print("-" * 70)
 
-        if convergence_data:
-            nsteps = len(convergence_data)
-            print("\nOptimization Progress (Total {0} steps):".format(nsteps))
-            print("-"*60)
-            print("Step     Max Force(eV/Å)    RMS Force(eV/Å)     Status")
-            print("-"*60)
+            for i, step in enumerate(self.ionic_steps, 1):
+                max_f = step['max_force']
+                rms_f = step['rms_force']
+                stress = step.get('stress_total', 0.0)
+                status = "Converged" if max_f < self.ediffg else "Running"
+                print(f"{i:4d}  {max_f:12.6f}  {rms_f:12.6f}  {stress:10.4f}  {status:<10}")
 
-            for d in convergence_data:
-                status = "Converged" if d['converged'] else "Running"
-                print("{0:4d}     {1:12.6f}    {2:12.6f}    {3}".format(
-                    d['step'], d['max_force'], d['rms_force'], status))
+            print("-" * 70)
 
-            print("-"*60)
-
-            final = convergence_data[-1]
-            if final['converged']:
-                print("\n Optimization converged at step {0}.".format(final['step']))
-                print("   Final max force: {0:.6f} eV/Å   (threshold: {1:.4f} eV/Å)".format(
-                    final['max_force'], self.ediffg))
+            final = self.ionic_steps[-1]
+            if final['max_force'] < self.ediffg:
+                print(f"\n  Optimization CONVERGED at step {nsteps}")
+                print(f"  Final max force: {final['max_force']:.6f} eV/A (threshold: {self.ediffg:.4f})")
             else:
-                print("\n Not converged (after {0} steps)".format(nsteps))
-                print("   Current max force: {0:.6f} eV/Å   (target: < {1:.4f} eV/Å)".format(
-                    final['max_force'], self.ediffg))
+                print(f"\n  NOT CONVERGED after {nsteps} steps")
+                print(f"  Current max force: {final['max_force']:.6f} eV/A (target: < {self.ediffg:.4f})")
+                if 'stress_total' in final:
+                    print(f"  Current stress: {final['stress_total']:.4f}")
 
+        problematic = self.identify_problematic_atoms()
         if problematic:
-            print("\nProblematic Atoms (Force > {0:.4f} eV/Å):".format(self.ediffg))
-            print("-"*80)
-            print("Rank  Index  Element  Position                         Force (eV/Å)")
-            print("-"*80)
+            print(f"\nProblematic Atoms (|F| > {self.ediffg:.4f} eV/A):")
+            print("-" * 90)
+            print(f"{'Rank':>4}  {'Index':>5}  {'Elem':>4}  {'|Force|':>10}  "
+                  f"{'X':>8}  {'Y':>8}  {'Z':>8}  {'Fx':>8}  {'Fy':>8}  {'Fz':>8}")
+            print("-" * 90)
 
-            for rank, atom in enumerate(problematic[:10], 1):
-                pos = atom.get('position') or (0.0, 0.0, 0.0)
-                print("{0:3d}   {1:4d}   {2:3s}      ({3:8.6f}, {4:8.6f}, {5:8.6f})   {6:10.6f}".format(
-                    rank, atom.get('index', -1), atom.get('element', 'X'),
-                    pos[0], pos[1], pos[2], atom.get('force_magnitude', 0.0)))
+            for rank, atom in enumerate(problematic[:15], 1):
+                px, py, pz = atom['position']
+                fx, fy, fz = atom['force_vector']
+                print(f"{rank:4d}  {atom['index']:5d}  {atom['element']:>4}  "
+                      f"{atom['force_magnitude']:10.4f}  "
+                      f"{px:8.3f}  {py:8.3f}  {pz:8.3f}  "
+                      f"{fx:8.4f}  {fy:8.4f}  {fz:8.4f}")
 
-            if len(problematic) > 10:
-                print("... {0} more atoms not shown".format(len(problematic) - 10))
+            if len(problematic) > 15:
+                print(f"... {len(problematic) - 15} more atoms not shown")
+
+            print(f"\nTotal unconverged atoms: {len(problematic)}")
 
     def run(self):
-        print("VASP Force Convergence Analyzer")
-        print("="*50)
-        start_time = time.time()
+        print("VTST-VASP Force Convergence Analyzer")
+        print("=" * 50)
+        start = time.time()
 
         self.parse_incar()
         self.parse_poscar()
         self.parse_outcar()
 
-        if not self.force_tables:
-            print("No force data found in OUTCAR")
+        if not self.ionic_steps:
+            print("No ionic step data found in OUTCAR")
             return
 
-        convergence_data = self.calculate_convergence_metrics()
-        problematic = self.identify_problematic_atoms()
-
-        self.print_report(convergence_data=convergence_data, problematic=problematic)
+        self.print_report()
         self.plot_convergence()
 
-        elapsed = time.time() - start_time
-        print(f"\nFinished in {elapsed:.2f} s.")
+        elapsed = time.time() - start
+        print(f"\nFinished in {elapsed:.2f}s")
 
 
 def main():
-    analyzer = VASPForceAnalyzer()
+    analyzer = VTSTForceAnalyzer()
     analyzer.run()
 
 
